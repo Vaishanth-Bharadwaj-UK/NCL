@@ -9,7 +9,7 @@ START	ORG	$1000
     
     MOVE    #LIST,A0
     MOVE    #15,D0
-    MOVE #ARRAY,A3
+    MOVE    #ARRAY,A3
 GENERATE
     MOVE    (A3),val(A0)
     MOVE    A0,D2
@@ -112,6 +112,7 @@ SEG_DAT DC.B    $3F
     DC.B    $80
     
 	END	START
+
 
 *~Font name~Courier New~
 *~Font size~10~

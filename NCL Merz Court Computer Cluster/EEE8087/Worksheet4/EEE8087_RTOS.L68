@@ -1,0 +1,1412 @@
+00000400 Starting Address
+Assembler used: EASy68K Editor/Assembler v5.16.01
+Created On: 10-12-2026 10:52:22
+
+00000000                             1  *------------------------------------------------------------------------------
+00000000                             2  * Title      : EEE8087 Real-Time Operating System (RTOS) & Test Suite
+00000000                             3  * Written by : [Vaishanth Bharadwaj (240405588)]
+00000000                             4  * Date       : 10/12/2026
+00000000                             5  * Description: Pre-emptive, time-slicing RTOS for the Motorola 68000 (EASy68K).
+00000000                             6  *              Supports dynamic task creation/deletion, circular round-robin
+00000000                             7  *              scheduling, multi-instance mutex synchronisation, and hardware
+00000000                             8  *              timer delays, accompanied by three integrated test applications.
+00000000                             9  *------------------------------------------------------------------------------
+00000000                            10  
+00000000                            11  ;==============================================================================
+00000000                            12  ; SYSTEM CONSTANTS & EQUATES
+00000000                            13  ;==============================================================================
+00000000                            14  
+00000000                            15  ; --- System Call Trap & Function Identifiers (passed in D0) ---
+00000000  =00000000                 16  sys         equ     0               ; System call trap vector (TRAP #0)
+00000000  =00000000                 17  systim      equ     0               ; Internal ID 0: Hardware Timer Interrupt
+00000000  =00000001                 18  syscr       equ     1               ; Function 1: Create new task (D1=PC, D2=SP)
+00000000  =00000002                 19  sysdel      equ     2               ; Function 2: Delete calling task
+00000000  =00000003                 20  syswtmx     equ     3               ; Function 3: Wait on mutex (D1=Mutex ID)
+00000000  =00000004                 21  syssgmx     equ     4               ; Function 4: Signal mutex (D1=Mutex ID)
+00000000  =00000005                 22  sysinmx     equ     5               ; Function 5: Initialise mutex (D1=ID, D2=Val)
+00000000  =00000006                 23  syswttm     equ     6               ; Function 6: Wait on timer (D1=Ticks)
+00000000                            24  
+00000000                            25  ; --- Return Status Codes (returned in D0) ---
+00000000  =00000000                 26  err_ok      equ     0               ; System call succeeded
+00000000  =FFFFFFFF                 27  err_fail    equ     -1              ; System call failed (full TCBs / bad param)
+00000000                            28  
+00000000                            29  ; --- Memory Map & System Sizing Constants ---
+00000000  =00000800                 30  sysstk      equ     $00000800       ; System/Reset initial stack pointer
+00000000  =00001000                 31  usrcode     equ     $00001000       ; Start address of User Task 0 (T0)
+00000000  =00008000                 32  usrstk      equ     $00008000       ; Default top-of-stack for User Task 0
+00000000  =00000A00                 33  idlestk     equ     $00000A00       ; Private stack top for internal Idle Task
+00000000                            34  
+00000000  =00000008                 35  ntcblst     equ     8               ; Maximum number of concurrent user TCBs
+00000000  =00000004                 36  nmutex      equ     4               ; Number of available system mutexes
+00000000                            37  
+00000000                            38  ; --- Wait Reason Flags (stored in tcbwtype) ---
+00000000  =00000000                 39  wt_none     equ     0               ; Task is not waiting (Ready or Unused)
+00000000  =00000001                 40  wt_timer    equ     1               ; Task is blocked waiting for timer expiry
+00000000  =00000002                 41  wt_mutex    equ     2               ; Task is blocked waiting for a mutex
+00000000                            42  
+00000000                            43  ; --- Hardware Memory-Mapped I/O Addresses (EASy68K Peripherals) ---
+00000000  =00E00000                 44  sevseg0     equ     $00E00000       ; 7-Segment Display Digit 0 (Leftmost)
+00000000  =00E00002                 45  sevseg1     equ     $00E00002       ; 7-Segment Display Digit 1
+00000000  =00E00004                 46  sevseg2     equ     $00E00004       ; 7-Segment Display Digit 2
+00000000  =00E00006                 47  sevseg3     equ     $00E00006       ; 7-Segment Display Digit 3
+00000000  =00E00008                 48  sevseg4     equ     $00E00008       ; 7-Segment Display Digit 4
+00000000  =00E0000A                 49  sevseg5     equ     $00E0000A       ; 7-Segment Display Digit 5
+00000000  =00E0000C                 50  sevseg6     equ     $00E0000C       ; 7-Segment Display Digit 6 (Tens)
+00000000  =00E0000E                 51  sevseg7     equ     $00E0000E       ; 7-Segment Display Digit 7 (Rightmost/Units)
+00000000  =00E00010                 52  led         equ     $00E00010       ; 8-bit LED array (Bit 0 = RH, Bit 7 = LH)
+00000000  =00E00012                 53  sw_perm     equ     $00E00012       ; 8-bit Toggle/Permanent switches
+00000000  =00E00014                 54  sw          equ     $00E00014       ; 8-bit Push-button switches (Active-LOW)
+00000000                            55  
+00000000                            56  ;==============================================================================
+00000000                            57  ; DATA STRUCTURE DEFINITIONS (OFFSETS)
+00000000                            58  ;==============================================================================
+00000000                            59  
+00000000                            60  ; --- Task Control Block (TCB) Record Structure ---
+00000000                            61  tcb         org     0               ; Offsets relative to base of TCB
+00000000                            62  tcbd0       ds.l    1               ; Saved Data Register D0
+00000004                            63  tcbd1       ds.l    1               ; Saved Data Register D1
+00000008                            64  tcbd2       ds.l    1               ; Saved Data Register D2
+0000000C                            65  tcbd3       ds.l    1               ; Saved Data Register D3
+00000010                            66  tcbd4       ds.l    1               ; Saved Data Register D4
+00000014                            67  tcbd5       ds.l    1               ; Saved Data Register D5
+00000018                            68  tcbd6       ds.l    1               ; Saved Data Register D6
+0000001C                            69  tcbd7       ds.l    1               ; Saved Data Register D7
+00000020                            70  tcba0       ds.l    1               ; Saved Address Register A0
+00000024                            71  tcba1       ds.l    1               ; Saved Address Register A1
+00000028                            72  tcba2       ds.l    1               ; Saved Address Register A2
+0000002C                            73  tcba3       ds.l    1               ; Saved Address Register A3
+00000030                            74  tcba4       ds.l    1               ; Saved Address Register A4
+00000034                            75  tcba5       ds.l    1               ; Saved Address Register A5
+00000038                            76  tcba6       ds.l    1               ; Saved Address Register A6
+0000003C                            77  tcba7       ds.l    1               ; Saved Stack Pointer (A7 / SP)
+00000040                            78  tcbsr       ds.l    1               ; Saved Status Register (16-bit in low word)
+00000044                            79  tcbpc       ds.l    1               ; Saved Program Counter (32-bit address)
+00000048                            80  tcbnext     ds.l    1               ; Pointer to next TCB in Ready or Wait list
+0000004C                            81  tcbused     ds.l    1               ; Allocation flag: 0 = Free, 1 = In Use
+00000050                            82  tcbwtim     ds.l    1               ; Target system tick count for timer wake-up
+00000054                            83  tcbwtype    ds.l    1               ; Wait state type (wt_none / wt_timer / wt_mutex)
+00000058                            84  tcbmid      ds.l    1               ; Mutex ID being waited on (if wt_mutex)
+0000005C  =0000005C                 85  tcblen      equ     *               ; Total length of one TCB record in bytes
+0000005C                            86  
+0000005C                            87  ; --- Mutex Control Block Structure ---
+00000000                            88  mtx         org     0               ; Offsets relative to base of Mutex record
+00000000                            89  mtxval      ds.l    1               ; Mutex state: 1 = Unlocked/Available, 0 = Locked
+00000004  =00000004                 90  mtxlen      equ     *               ; Total length of one Mutex record in bytes
+00000004                            91  
+00000004                            92  ;==============================================================================
+00000004                            93  ; INTERRUPT VECTOR TABLE (LOW MEMORY)
+00000004                            94  ;==============================================================================
+00000000                            95              org     $00000000
+00000000                            96  
+00000000= 00000800                  97              dc.l    sysstk          ; $00: Initial Supervisor Stack Pointer
+00000004= 00000400                  98              dc.l    res             ; $04: Initial Program Counter (Reset Vector)
+00000008                            99  
+00000064                           100              org     $00000064
+00000064= 000004F2                 101              dc.l    fltint          ; $64: Level 1 Autovector (Hardware Timer)
+00000068                           102  
+00000080                           103              org     $00000080
+00000080= 0000050E                 104              dc.l    flsint          ; $80: TRAP #0 Vector (RTOS System Calls)
+00000084                           105  
+00000084                           106  ;==============================================================================
+00000084                           107  ; RTOS KERNEL CODE SECTION
+00000084                           108  ;==============================================================================
+00000400                           109              org     $00000400       ; Place RTOS kernel safely above vector table
+00000400                           110  
+00000400                           111  ;------------------------------------------------------------------------------
+00000400                           112  ; SYSTEM RESET ROUTINE (res)
+00000400                           113  ; Initialises all kernel data structures, clears TCBs and mutexes, creates
+00000400                           114  ; default User Task 0 (usrcode) and the fallback Idle Task, then dispatches T0.
+00000400                           115  ;------------------------------------------------------------------------------
+00000400                           116  res:
+00000400  007C 0700                117              or      #$0700,sr       ; Ensure all interrupts are masked during boot
+00000404  2E7C 00000800            118              move.l  #sysstk,sp      ; Initialise supervisor stack pointer
+0000040A                           119  
+0000040A                           120              ; 1. Clear system global variables
+0000040A  23FC 00000000 00000E2C   121              move.l  #0,rdytcb       ; Ready queue initially empty
+00000414  23FC 00000000 00000E30   122              move.l  #0,wttcb        ; Wait queue initially empty
+0000041E  23FC 00000000 00000E40   123              move.l  #0,time         ; System tick counter = 0
+00000428  23FC 00000000 00000E3C   124              move.l  #0,id           ; Current service ID = 0
+00000432  23FC 00000000 00000E44   125              move.l  #0,is_idle      ; Not currently running idle task
+0000043C                           126  
+0000043C                           127              ; 2. Mark all user TCB slots as unused and zero their contents
+0000043C  207C 00000AE0            128              move.l  #tcblst,a0      ; A0 -> start of TCB pool
+00000442  7008                     129              move.l  #ntcblst,d0     ; D0 = loop counter (number of TCBs)
+00000444                           130  res_tcb_lp:
+00000444  217C 00000000 004C       131              move.l  #0,tcbused(a0)  ; Mark TCB as free
+0000044C  217C 00000000 0048       132              move.l  #0,tcbnext(a0)  ; Clear next pointer
+00000454  217C 00000000 0054       133              move.l  #wt_none,tcbwtype(a0)
+0000045C  217C 00000000 0050       134              move.l  #0,tcbwtim(a0)
+00000464  217C 00000000 0058       135              move.l  #0,tcbmid(a0)
+0000046C  D1FC 0000005C            136              add.l   #tcblen,a0      ; Advance to next TCB slot
+00000472  5380                     137              sub.l   #1,d0
+00000474  66CE                     138              bne     res_tcb_lp
+00000476                           139  
+00000476                           140              ; 3. Initialise all system mutexes to unlocked (1) by default
+00000476  207C 00000E1C            141              move.l  #mtxlst,a0      ; A0 -> start of Mutex table
+0000047C  7004                     142              move.l  #nmutex,d0      ; D0 = number of mutexes
+0000047E                           143  res_mtx_lp:
+0000047E  217C 00000001 0000       144              move.l  #1,mtxval(a0)   ; Default mutex value = 1 (available)
+00000486  5888                     145              add.l   #mtxlen,a0
+00000488  5380                     146              sub.l   #1,d0
+0000048A  66F2                     147              bne     res_mtx_lp
+0000048C                           148  
+0000048C                           149              ; 4. Set up the internal Idle Task TCB (used if all user tasks block)
+0000048C  207C 00000DC0            150              move.l  #idletcb,a0     ; A0 -> dedicated Idle TCB
+00000492  6100 053E                151              bsr     clr_tcb_regs    ; Zero all general-purpose registers
+00000496  217C 00000ADE 0044       152              move.l  #idle_task,tcbpc(a0) ; Entry point = idle_task
+0000049E  217C 00000A00 003C       153              move.l  #idlestk,tcba7(a0)   ; Private stack top
+000004A6  217C 00002000 0040       154              move.l  #$2000,tcbsr(a0)     ; Supervisor mode, interrupt mask = 0
+000004AE  217C 00000001 004C       155              move.l  #1,tcbused(a0)       ; Mark internal TCB active
+000004B6  2148 0048                156              move.l  a0,tcbnext(a0)       ; Points to itself
+000004BA                           157  
+000004BA                           158              ; 5. Create default User Task 0 (T0) in first TCB slot
+000004BA  207C 00000AE0            159              move.l  #tcblst,a0      ; Allocate TCB[0] for Task 0
+000004C0  6100 0510                160              bsr     clr_tcb_regs    ; Clean initial register state
+000004C4  217C 00001000 0044       161              move.l  #usrcode,tcbpc(a0)   ; T0 starts at usrcode ($1000)
+000004CC  217C 00008000 003C       162              move.l  #usrstk,tcba7(a0)    ; T0 stack starts at usrstk ($8000)
+000004D4  217C 00002000 0040       163              move.l  #$2000,tcbsr(a0)     ; SR: Supervisor bit set, INT mask = 000
+000004DC  217C 00000001 004C       164              move.l  #1,tcbused(a0)       ; Mark TCB[0] as in use
+000004E4  2148 0048                165              move.l  a0,tcbnext(a0)       ; Circular single-node ready list
+000004E8  23C8 00000E2C            166              move.l  a0,rdytcb            ; T0 is the initial running task
+000004EE                           167  
+000004EE                           168              ; 6. Jump directly to Dispatcher to launch Task 0
+000004EE  6000 0582                169              bra     disp
+000004F2                           170  
+000004F2                           171  ;------------------------------------------------------------------------------
+000004F2                           172  ; FIRST-LEVEL INTERRUPT HANDLER (FLIH)
+000004F2                           173  ; Unified entry point for hardware timer interrupts (fltint) and TRAP #0
+000004F2                           174  ; software system calls (flsint). Saves full CPU context of the interrupted
+000004F2                           175  ; task into its TCB so the kernel can safely execute service routines.
+000004F2                           176  ;------------------------------------------------------------------------------
+000004F2                           177  fltint:                             ; ENTRY FROM LEVEL 1 TIMER INTERRUPT
+000004F2  007C 0700                178              or      #$0700,sr       ; Mask all hardware interrupts (uninterruptible)
+000004F6  23C0 00000E38            179              move.l  d0,d0sav        ; Temporarily preserve user D0
+000004FC  7000                     180              move.l  #systim,d0      ; Set kernel service ID = 0 (Timer)
+000004FE  23C0 00000E3C            181              move.l  d0,id
+00000504  2039 00000E38            182              move.l  d0sav,d0        ; Restore user D0 prior to context save
+0000050A  6000 0010                183              bra     fl1
+0000050E                           184  
+0000050E                           185  flsint:                             ; ENTRY FROM TRAP #0 (SOFTWARE INTERRUPT)
+0000050E  007C 0700                186              or      #$0700,sr       ; Mask hardware interrupts immediately
+00000512  23C0 00000E3C            187              move.l  d0,id           ; D0 holds requested system call function ID
+00000518  6000 0002                188              bra     fl1
+0000051C                           189  
+0000051C                           190  fl1:
+0000051C  23C8 00000E34            191              move.l  a0,a0sav        ; Preserve user A0 before using A0 as pointer
+00000522                           192  
+00000522                           193              ; Determine which TCB was running (User TCB or Internal Idle TCB)
+00000522  2039 00000E44            194              move.l  is_idle,d0
+00000528  6700 000C                195              beq     fl_user_tcb     ; If is_idle == 0, save into rdytcb
+0000052C  207C 00000DC0            196              move.l  #idletcb,a0     ; Otherwise, save into idletcb
+00000532  6000 0008                197              bra     fl_save_ctx
+00000536                           198  
+00000536                           199  fl_user_tcb:
+00000536  2079 00000E2C            200              move.l  rdytcb,a0       ; A0 -> currently running user TCB
+0000053C                           201  
+0000053C                           202  fl_save_ctx:
+0000053C                           203              ; Save all data registers D0-D7 into TCB
+0000053C  2140 0000                204              move.l  d0,tcbd0(a0)
+00000540  2141 0004                205              move.l  d1,tcbd1(a0)
+00000544  2142 0008                206              move.l  d2,tcbd2(a0)
+00000548  2143 000C                207              move.l  d3,tcbd3(a0)
+0000054C  2144 0010                208              move.l  d4,tcbd4(a0)
+00000550  2145 0014                209              move.l  d5,tcbd5(a0)
+00000554  2146 0018                210              move.l  d6,tcbd6(a0)
+00000558  2147 001C                211              move.l  d7,tcbd7(a0)
+0000055C                           212  
+0000055C                           213              ; Save original user A0 (from a0sav) and A1-A6 into TCB
+0000055C  2039 00000E34            214              move.l  a0sav,d0
+00000562  2140 0020                215              move.l  d0,tcba0(a0)
+00000566  2149 0024                216              move.l  a1,tcba1(a0)
+0000056A  214A 0028                217              move.l  a2,tcba2(a0)
+0000056E  214B 002C                218              move.l  a3,tcba3(a0)
+00000572  214C 0030                219              move.l  a4,tcba4(a0)
+00000576  214D 0034                220              move.l  a5,tcba5(a0)
+0000057A  214E 0038                221              move.l  a6,tcba6(a0)
+0000057E                           222  
+0000057E                           223              ; Pop 2-byte Status Register (SR) pushed by 68000 exception hardware
+0000057E  7000                     224              move.l  #0,d0           ; Clear upper word of D0
+00000580  3017                     225              move.w  (sp),d0         ; Read SR from exception stack frame
+00000582  548F                     226              add.l   #2,sp           ; Advance SP past SR
+00000584  2140 0040                227              move.l  d0,tcbsr(a0)    ; Store SR in TCB
+00000588                           228  
+00000588                           229              ; Pop 4-byte Program Counter (PC) pushed by 68000 exception hardware
+00000588  2017                     230              move.l  (sp),d0         ; Read return PC from exception stack frame
+0000058A  588F                     231              add.l   #4,sp           ; Advance SP past PC
+0000058C  2140 0044                232              move.l  d0,tcbpc(a0)    ; Store PC in TCB
+00000590                           233  
+00000590                           234              ; Save restored task Stack Pointer (A7) into TCB
+00000590  214F 003C                235              move.l  a7,tcba7(a0)
+00000594                           236  
+00000594                           237              ; Switch to dedicated kernel stack while executing service routines
+00000594  2E7C 00000800            238              move.l  #sysstk,sp
+0000059A                           239  
+0000059A                           240  ;==============================================================================
+0000059A                           241  ; SECOND-LEVEL SERVICE ROUTINES (SWITCH / DISPATCH TABLE ON 'id')
+0000059A                           242  ;==============================================================================
+0000059A                           243  serv:
+0000059A  2039 00000E3C            244              move.l  id,d0           ; Load interrupt / system call ID
+000005A0  B0BC 00000000            245              cmp.l   #systim,d0      ; ID 0: Hardware Timer Tick?
+000005A6  6700 0054                246              beq     srv_timer
+000005AA  B0BC 00000001            247              cmp.l   #syscr,d0       ; ID 1: Create Task?
+000005B0  6700 00EA                248              beq     srv_create
+000005B4  B0BC 00000002            249              cmp.l   #sysdel,d0      ; ID 2: Delete Task?
+000005BA  6700 0154                250              beq     srv_delete
+000005BE  B0BC 00000003            251              cmp.l   #syswtmx,d0     ; ID 3: Wait on Mutex?
+000005C4  6700 018A                252              beq     srv_wt_mtx
+000005C8  B0BC 00000004            253              cmp.l   #syssgmx,d0     ; ID 4: Signal Mutex?
+000005CE  6700 01F0                254              beq     srv_sg_mtx
+000005D2  B0BC 00000005            255              cmp.l   #sysinmx,d0     ; ID 5: Initialise Mutex?
+000005D8  6700 029C                256              beq     srv_in_mtx
+000005DC  B0BC 00000006            257              cmp.l   #syswttm,d0     ; ID 6: Wait on Timer?
+000005E2  6700 02EA                258              beq     srv_wt_tim
+000005E6                           259  
+000005E6                           260              ; Unknown/Invalid System Call ID -> return error code in caller's D0
+000005E6  2079 00000E2C            261              move.l  rdytcb,a0
+000005EC  6700 045E                262              beq     sched
+000005F0  217C FFFFFFFF 0000       263              move.l  #err_fail,tcbd0(a0)
+000005F8  6000 0452                264              bra     sched
+000005FC                           265  
+000005FC                           266  ;------------------------------------------------------------------------------
+000005FC                           267  ; SERVICE 0: HARDWARE TIMER INTERRUPT (srv_timer)
+000005FC                           268  ; Increments global system clock, scans the wait list for any tasks whose
+000005FC                           269  ; timer delay has expired, transfers them back to the ready queue, and then
+000005FC                           270  ; enters the scheduler to perform round-robin time-slicing.
+000005FC                           271  ;------------------------------------------------------------------------------
+000005FC                           272  srv_timer:
+000005FC  2039 00000E40            273              move.l  time,d0         ; Increment monotonic system tick counter
+00000602  5280                     274              add.l   #1,d0
+00000604  23C0 00000E40            275              move.l  d0,time         ; D0 now holds current system time
+0000060A                           276  
+0000060A                           277              ; Traverse wait list (wttcb) to wake up expired timer tasks
+0000060A  227C 00000000            278              move.l  #0,a1           ; A1 = previous TCB in wait list (0 = head)
+00000610  2079 00000E30            279              move.l  wttcb,a0        ; A0 = current TCB being inspected
+00000616                           280  
+00000616                           281  tm_scan_lp:
+00000616  B1FC 00000000            282              cmp.l   #0,a0           ; Reached end of wait list?
+0000061C  6700 0058                283              beq     tm_scan_done
+00000620                           284  
+00000620  2468 0048                285              move.l  tcbnext(a0),a2  ; Save next pointer before potential unlink
+00000624                           286  
+00000624                           287              ; Check if this waiting task is waiting on a timer
+00000624  2228 0054                288              move.l  tcbwtype(a0),d1
+00000628  B2BC 00000001            289              cmp.l   #wt_timer,d1
+0000062E  6600 0040                290              bne     tm_next_node    ; Not a timer wait (e.g. waiting on mutex)
+00000632                           291  
+00000632                           292              ; Check if current time >= tcbwtim (signed comparison handles wrap)
+00000632  2239 00000E40            293              move.l  time,d1
+00000638  92A8 0050                294              sub.l   tcbwtim(a0),d1  ; D1 = time - target_expiry
+0000063C  6B00 0032                295              bmi     tm_next_node    ; If negative, timer has not yet expired
+00000640                           296  
+00000640                           297              ; Timer expired! Unlink A0 from wait list (using A1 as predecessor)
+00000640  B3FC 00000000            298              cmp.l   #0,a1           ; Was A0 at the head of wttcb?
+00000646  6600 000C                299              bne     tm_unlink_mid
+0000064A  23CA 00000E30            300              move.l  a2,wttcb        ; Update head of wait list to A2
+00000650  6000 0006                301              bra     tm_requeue
+00000654                           302  
+00000654                           303  tm_unlink_mid:
+00000654  234A 0048                304              move.l  a2,tcbnext(a1)  ; Bypass A0: prev->next = next
+00000658                           305  
+00000658                           306  tm_requeue:
+00000658  217C 00000000 0054       307              move.l  #wt_none,tcbwtype(a0)
+00000660  217C 00000000 0050       308              move.l  #0,tcbwtim(a0)
+00000668  6100 02B0                309              bsr     enq_ready       ; Append woken task to end of ready queue
+0000066C                           310              ; Note: A1 (previous node) stays unchanged since A0 was removed
+0000066C  204A                     311              move.l  a2,a0           ; Advance A0 to saved next node
+0000066E  60A6                     312              bra     tm_scan_lp
+00000670                           313  
+00000670                           314  tm_next_node:
+00000670  2248                     315              move.l  a0,a1           ; Advance predecessor A1 = A0
+00000672  204A                     316              move.l  a2,a0           ; Advance current A0 = A2
+00000674  60A0                     317              bra     tm_scan_lp
+00000676                           318  
+00000676                           319  tm_scan_done:
+00000676                           320              ; Perform round-robin rotation if user tasks are ready
+00000676  2039 00000E44            321              move.l  is_idle,d0
+0000067C  6600 03CE                322              bne     sched           ; If CPU was idle, pick head of ready list
+00000680  2079 00000E2C            323              move.l  rdytcb,a0
+00000686  B1FC 00000000            324              cmp.l   #0,a0
+0000068C  6700 03BE                325              beq     sched
+00000690  23E8 0048 00000E2C       326              move.l  tcbnext(a0),rdytcb ; Rotate ready pointer to next task
+00000698  6000 03B2                327              bra     sched
+0000069C                           328  
+0000069C                           329  ;------------------------------------------------------------------------------
+0000069C                           330  ; SERVICE 1: CREATE TASK (syscr)
+0000069C                           331  ; Parameters: D1 = Start PC of new task, D2 = Top-of-Stack (SP) of new task.
+0000069C                           332  ; Returns   : D0 = 0 (err_ok) on success, -1 (err_fail) if TCB pool is full.
+0000069C                           333  ; Behaviour : Allocates an unused TCB, initialises its registers/PC/SP/SR,
+0000069C                           334  ;             and inserts it at the tail of the circular ready queue. The
+0000069C                           335  ;             calling task continues executing its current time slice.
+0000069C                           336  ;------------------------------------------------------------------------------
+0000069C                           337  srv_create:
+0000069C  2679 00000E2C            338              move.l  rdytcb,a3       ; A3 -> calling task's TCB
+000006A2                           339  
+000006A2                           340              ; Search TCB pool for a free slot (tcbused == 0)
+000006A2  207C 00000AE0            341              move.l  #tcblst,a0      ; A0 -> start of TCB array
+000006A8  7008                     342              move.l  #ntcblst,d0     ; D0 = total slots to search
+000006AA                           343  cr_find_lp:
+000006AA  2628 004C                344              move.l  tcbused(a0),d3
+000006AE  6700 0018                345              beq     cr_found        ; Found free TCB at A0!
+000006B2  D1FC 0000005C            346              add.l   #tcblen,a0
+000006B8  5380                     347              sub.l   #1,d0
+000006BA  66EE                     348              bne     cr_find_lp
+000006BC                           349  
+000006BC                           350              ; Error: No free TCB slots available
+000006BC  277C FFFFFFFF 0000       351              move.l  #err_fail,tcbd0(a3)
+000006C4  6000 0386                352              bra     sched
+000006C8                           353  
+000006C8                           354  cr_found:
+000006C8                           355              ; Initialise new TCB at A0
+000006C8  6100 0308                356              bsr     clr_tcb_regs        ; Zero D0-D7 and A0-A6
+000006CC  216B 0004 0044           357              move.l  tcbd1(a3),tcbpc(a0) ; New task PC = caller's D1
+000006D2  216B 0008 003C           358              move.l  tcbd2(a3),tcba7(a0) ; New task SP = caller's D2
+000006D8  217C 00002000 0040       359              move.l  #$2000,tcbsr(a0)    ; Supervisor mode, interrupts enabled
+000006E0  217C 00000001 004C       360              move.l  #1,tcbused(a0)      ; Mark TCB as allocated
+000006E8  217C 00000000 0054       361              move.l  #wt_none,tcbwtype(a0)
+000006F0  217C 00000000 0050       362              move.l  #0,tcbwtim(a0)
+000006F8  217C 00000000 0058       363              move.l  #0,tcbmid(a0)
+00000700                           364  
+00000700                           365              ; Enqueue new task at the tail of the ready queue
+00000700  6100 0218                366              bsr     enq_ready
+00000704                           367  
+00000704                           368              ; Return success code (0) in caller's D0
+00000704  277C 00000000 0000       369              move.l  #err_ok,tcbd0(a3)
+0000070C  6000 033E                370              bra     sched
+00000710                           371  
+00000710                           372  ;------------------------------------------------------------------------------
+00000710                           373  ; SERVICE 2: DELETE TASK (sysdel)
+00000710                           374  ; Parameters: None (terminates the currently executing calling task).
+00000710                           375  ; Behaviour : Unlinks calling task from the ready list, marks its TCB unused
+00000710                           376  ;             so memory/slot can be reused, and dispatches the next ready task.
+00000710                           377  ;------------------------------------------------------------------------------
+00000710                           378  srv_delete:
+00000710  2079 00000E2C            379              move.l  rdytcb,a0       ; A0 -> calling task to delete
+00000716  B1FC 00000000            380              cmp.l   #0,a0
+0000071C  6700 032E                381              beq     sched
+00000720                           382  
+00000720                           383              ; Remove A0 from circular ready list (updates rdytcb to next task)
+00000720  6100 022C                384              bsr     deq_ready_head
+00000724                           385  
+00000724                           386              ; Clear and release TCB slot
+00000724  217C 00000000 004C       387              move.l  #0,tcbused(a0)
+0000072C  217C 00000000 0048       388              move.l  #0,tcbnext(a0)
+00000734  217C 00000000 0054       389              move.l  #wt_none,tcbwtype(a0)
+0000073C  217C 00000000 0050       390              move.l  #0,tcbwtim(a0)
+00000744  217C 00000000 0058       391              move.l  #0,tcbmid(a0)
+0000074C                           392  
+0000074C  6000 02FE                393              bra     sched           ; Schedule next ready task (or idle if none)
+00000750                           394  
+00000750                           395  ;------------------------------------------------------------------------------
+00000750                           396  ; SERVICE 3: WAIT ON MUTEX (syswtmx)
+00000750                           397  ; Parameters: D1 = Mutex ID (0 to nmutex-1).
+00000750                           398  ; Returns   : D0 = 0 (err_ok) when mutex acquired, -1 (err_fail) if bad ID.
+00000750                           399  ; Behaviour : If mutex == 1, sets mutex = 0 and caller stays running.
+00000750                           400  ;             If mutex == 0, removes caller from ready list and places it onto
+00000750                           401  ;             the wait list (wttcb) until another task signals this mutex.
+00000750                           402  ;------------------------------------------------------------------------------
+00000750                           403  srv_wt_mtx:
+00000750  2679 00000E2C            404              move.l  rdytcb,a3       ; A3 -> calling task's TCB
+00000756  222B 0004                405              move.l  tcbd1(a3),d1    ; D1 = requested Mutex ID
+0000075A                           406  
+0000075A                           407              ; Validate Mutex ID (0 <= D1 < nmutex)
+0000075A  6B00 0058                408              bmi     wtmx_bad_id
+0000075E  B2BC 00000004            409              cmp.l   #nmutex,d1
+00000764  6A00 004E                410              bpl     wtmx_bad_id
+00000768                           411  
+00000768                           412              ; Compute address of Mutex record: mtxlst + (D1 * mtxlen)
+00000768  227C 00000E1C            413              move.l  #mtxlst,a1
+0000076E  2401                     414              move.l  d1,d2
+00000770  E58A                     415              lsl.l   #2,d2           ; Multiply by 4 (mtxlen = 4 bytes)
+00000772  D3C2                     416              add.l   d2,a1           ; A1 -> target mutex
+00000774                           417  
+00000774                           418              ; Check mutex state
+00000774  2429 0000                419              move.l  mtxval(a1),d2
+00000778  6700 0016                420              beq     wtmx_block      ; If mutex == 0 (locked), caller must block
+0000077C                           421  
+0000077C                           422              ; Mutex is free (1): lock it (0) and allow caller to continue
+0000077C  237C 00000000 0000       423              move.l  #0,mtxval(a1)
+00000784  277C 00000000 0000       424              move.l  #err_ok,tcbd0(a3)
+0000078C  6000 02BE                425              bra     sched
+00000790                           426  
+00000790                           427  wtmx_block:
+00000790                           428              ; Mutex is locked: move calling task from ready list to wait list
+00000790  277C 00000000 0000       429              move.l  #err_ok,tcbd0(a3)       ; Pre-set return status for wake-up
+00000798  204B                     430              move.l  a3,a0
+0000079A  6100 01B2                431              bsr     deq_ready_head          ; Remove A3 from ready list
+0000079E  277C 00000002 0054       432              move.l  #wt_mutex,tcbwtype(a3)  ; Set wait reason = mutex
+000007A6  2741 0058                433              move.l  d1,tcbmid(a3)           ; Record which Mutex ID is awaited
+000007AA  204B                     434              move.l  a3,a0
+000007AC  6100 01F2                435              bsr     enq_wait                ; Append A3 to wait list
+000007B0  6000 029A                436              bra     sched
+000007B4                           437  
+000007B4                           438  wtmx_bad_id:
+000007B4  277C FFFFFFFF 0000       439              move.l  #err_fail,tcbd0(a3)
+000007BC  6000 028E                440              bra     sched
+000007C0                           441  
+000007C0                           442  ;------------------------------------------------------------------------------
+000007C0                           443  ; SERVICE 4: SIGNAL MUTEX (syssgmx)
+000007C0                           444  ; Parameters: D1 = Mutex ID (0 to nmutex-1).
+000007C0                           445  ; Returns   : D0 = 0 (err_ok) on success, -1 (err_fail) if invalid Mutex ID.
+000007C0                           446  ; Behaviour : Searches wait list for the first task waiting on Mutex D1.
+000007C0                           447  ;             If found, transfers it to the ready list and keeps mutex = 0.
+000007C0                           448  ;             If no task is waiting, sets mutex = 1. Caller remains ready.
+000007C0                           449  ;------------------------------------------------------------------------------
+000007C0                           450  srv_sg_mtx:
+000007C0  2679 00000E2C            451              move.l  rdytcb,a3       ; A3 -> calling task's TCB
+000007C6  222B 0004                452              move.l  tcbd1(a3),d1    ; D1 = Mutex ID to signal
+000007CA                           453  
+000007CA                           454              ; Validate Mutex ID (0 <= D1 < nmutex)
+000007CA  6B00 009E                455              bmi     sgmx_bad_id
+000007CE  B2BC 00000004            456              cmp.l   #nmutex,d1
+000007D4  6A00 0094                457              bpl     sgmx_bad_id
+000007D8                           458  
+000007D8                           459              ; Compute address of Mutex record
+000007D8  247C 00000E1C            460              move.l  #mtxlst,a2
+000007DE  2401                     461              move.l  d1,d2
+000007E0  E58A                     462              lsl.l   #2,d2
+000007E2  D5C2                     463              add.l   d2,a2           ; A2 -> target mutex
+000007E4                           464  
+000007E4                           465              ; Scan wait list (wttcb) in FIFO order for first task awaiting D1
+000007E4  227C 00000000            466              move.l  #0,a1           ; A1 = previous node in wait list
+000007EA  2079 00000E30            467              move.l  wttcb,a0        ; A0 = current node in wait list
+000007F0                           468  
+000007F0                           469  sgmx_scan_lp:
+000007F0  B1FC 00000000            470              cmp.l   #0,a0           ; End of wait list reached?
+000007F6  6700 005E                471              beq     sgmx_none_wt
+000007FA                           472  
+000007FA  2428 0054                473              move.l  tcbwtype(a0),d2
+000007FE  B4BC 00000002            474              cmp.l   #wt_mutex,d2
+00000804  6600 000C                475              bne     sgmx_next
+00000808                           476  
+00000808  2428 0058                477              move.l  tcbmid(a0),d2
+0000080C  B481                     478              cmp.l   d1,d2           ; Waiting on this specific Mutex ID?
+0000080E  6700 000A                479              beq     sgmx_wake_task
+00000812                           480  
+00000812                           481  sgmx_next:
+00000812  2248                     482              move.l  a0,a1           ; Advance prev = current
+00000814  2068 0048                483              move.l  tcbnext(a0),a0  ; Advance current = next
+00000818  60D6                     484              bra     sgmx_scan_lp
+0000081A                           485  
+0000081A                           486  sgmx_wake_task:
+0000081A                           487              ; Unlink A0 from wait list
+0000081A  2428 0048                488              move.l  tcbnext(a0),d2  ; D2 = node after A0
+0000081E  B3FC 00000000            489              cmp.l   #0,a1           ; Was A0 at head of wait list?
+00000824  6600 000C                490              bne     sgmx_unlink_mid
+00000828  23C2 00000E30            491              move.l  d2,wttcb        ; Update head of wait list
+0000082E  6000 0006                492              bra     sgmx_to_ready
+00000832                           493  
+00000832                           494  sgmx_unlink_mid:
+00000832  2342 0048                495              move.l  d2,tcbnext(a1)  ; prev->next = next
+00000836                           496  
+00000836                           497  sgmx_to_ready:
+00000836                           498              ; Clear wait fields and enqueue woken task onto ready list
+00000836  217C 00000000 0054       499              move.l  #wt_none,tcbwtype(a0)
+0000083E  217C 00000000 0058       500              move.l  #0,tcbmid(a0)
+00000846  6100 00D2                501              bsr     enq_ready
+0000084A                           502              ; Mutex remains 0 (ownership transferred directly to woken task)
+0000084A  277C 00000000 0000       503              move.l  #err_ok,tcbd0(a3)
+00000852  6000 01F8                504              bra     sched
+00000856                           505  
+00000856                           506  sgmx_none_wt:
+00000856                           507              ; No tasks waiting on this mutex -> mark mutex available (1)
+00000856  257C 00000001 0000       508              move.l  #1,mtxval(a2)
+0000085E  277C 00000000 0000       509              move.l  #err_ok,tcbd0(a3)
+00000866  6000 01E4                510              bra     sched
+0000086A                           511  
+0000086A                           512  sgmx_bad_id:
+0000086A  277C FFFFFFFF 0000       513              move.l  #err_fail,tcbd0(a3)
+00000872  6000 01D8                514              bra     sched
+00000876                           515  
+00000876                           516  ;------------------------------------------------------------------------------
+00000876                           517  ; SERVICE 5: INITIALISE MUTEX (sysinmx)
+00000876                           518  ; Parameters: D1 = Mutex ID (0 to nmutex-1), D2 = Initial value (0 or 1).
+00000876                           519  ; Returns   : D0 = 0 (err_ok) on success, -1 (err_fail) if bad ID or value.
+00000876                           520  ;------------------------------------------------------------------------------
+00000876                           521  srv_in_mtx:
+00000876  2679 00000E2C            522              move.l  rdytcb,a3       ; A3 -> calling task's TCB
+0000087C  222B 0004                523              move.l  tcbd1(a3),d1    ; D1 = Mutex ID
+00000880  242B 0008                524              move.l  tcbd2(a3),d2    ; D2 = Initial value (must be 0 or 1)
+00000884                           525  
+00000884                           526              ; Validate Mutex ID
+00000884  6B00 003C                527              bmi     inmx_fail
+00000888  B2BC 00000004            528              cmp.l   #nmutex,d1
+0000088E  6A00 0032                529              bpl     inmx_fail
+00000892                           530  
+00000892                           531              ; Validate initial value (0 or 1)
+00000892  B4BC 00000000            532              cmp.l   #0,d2
+00000898  6700 000C                533              beq     inmx_valid
+0000089C  B4BC 00000001            534              cmp.l   #1,d2
+000008A2  6600 001E                535              bne     inmx_fail
+000008A6                           536  
+000008A6                           537  inmx_valid:
+000008A6  227C 00000E1C            538              move.l  #mtxlst,a1
+000008AC  2601                     539              move.l  d1,d3
+000008AE  E58B                     540              lsl.l   #2,d3
+000008B0  D3C3                     541              add.l   d3,a1           ; A1 -> target mutex
+000008B2  2342 0000                542              move.l  d2,mtxval(a1)   ; Set mutex value to 0 or 1
+000008B6                           543  
+000008B6  277C 00000000 0000       544              move.l  #err_ok,tcbd0(a3)
+000008BE  6000 018C                545              bra     sched
+000008C2                           546  
+000008C2                           547  inmx_fail:
+000008C2  277C FFFFFFFF 0000       548              move.l  #err_fail,tcbd0(a3)
+000008CA  6000 0180                549              bra     sched
+000008CE                           550  
+000008CE                           551  ;------------------------------------------------------------------------------
+000008CE                           552  ; SERVICE 6: WAIT ON TIMER (syswttm)
+000008CE                           553  ; Parameters: D1 = Number of timer ticks to sleep.
+000008CE                           554  ; Returns   : D0 = 0 (err_ok).
+000008CE                           555  ; Behaviour : Moves calling task from ready list to wait list until
+000008CE                           556  ;             (time >= current_time + D1). If D1 == 0, yields immediately.
+000008CE                           557  ;------------------------------------------------------------------------------
+000008CE                           558  srv_wt_tim:
+000008CE  2679 00000E2C            559              move.l  rdytcb,a3       ; A3 -> calling task's TCB
+000008D4  222B 0004                560              move.l  tcbd1(a3),d1    ; D1 = ticks to wait
+000008D8  277C 00000000 0000       561              move.l  #err_ok,tcbd0(a3)
+000008E0                           562  
+000008E0                           563              ; If D1 == 0, simply yield CPU to next ready task without blocking
+000008E0  B2BC 00000000            564              cmp.l   #0,d1
+000008E6  6700 0026                565              beq     wttm_yield
+000008EA                           566  
+000008EA                           567              ; Calculate wake-up timestamp: tcbwtim = time + D1
+000008EA  2439 00000E40            568              move.l  time,d2
+000008F0  D481                     569              add.l   d1,d2
+000008F2  2742 0050                570              move.l  d2,tcbwtim(a3)
+000008F6  277C 00000001 0054       571              move.l  #wt_timer,tcbwtype(a3)
+000008FE                           572  
+000008FE                           573              ; Move calling task from ready list to wait list
+000008FE  204B                     574              move.l  a3,a0
+00000900  6100 004C                575              bsr     deq_ready_head
+00000904  204B                     576              move.l  a3,a0
+00000906  6100 0098                577              bsr     enq_wait
+0000090A  6000 0140                578              bra     sched
+0000090E                           579  
+0000090E                           580  wttm_yield:
+0000090E  23EB 0048 00000E2C       581              move.l  tcbnext(a3),rdytcb
+00000916  6000 0134                582              bra     sched
+0000091A                           583  
+0000091A                           584  ;==============================================================================
+0000091A                           585  ; KERNEL QUEUE MANAGEMENT SUBROUTINES
+0000091A                           586  ;==============================================================================
+0000091A                           587  
+0000091A                           588  ;------------------------------------------------------------------------------
+0000091A                           589  ; enq_ready: Appends TCB pointed to by A0 to the tail of the circular ready
+0000091A                           590  ;            list (just before rdytcb). Preserves A1, A2, A3, D1, D2.
+0000091A                           591  ;------------------------------------------------------------------------------
+0000091A                           592  enq_ready:
+0000091A  2039 00000E2C            593              move.l  rdytcb,d0
+00000920  6600 000E                594              bne     enqr_nonempty
+00000924                           595  
+00000924                           596              ; Ready list was empty: A0 becomes sole circular node
+00000924  23C8 00000E2C            597              move.l  a0,rdytcb
+0000092A  2148 0048                598              move.l  a0,tcbnext(a0)
+0000092E  4E75                     599              rts
+00000930                           600  
+00000930                           601  enqr_nonempty:
+00000930  2879 00000E2C            602              move.l  rdytcb,a4       ; A4 = head of circular list
+00000936                           603  enqr_find_tail:
+00000936  B0AC 0048                604              cmp.l   tcbnext(a4),d0  ; Does A4->next point back to head?
+0000093A  6700 0008                605              beq     enqr_insert
+0000093E  286C 0048                606              move.l  tcbnext(a4),a4
+00000942  60F2                     607              bra     enqr_find_tail
+00000944                           608  
+00000944                           609  enqr_insert:
+00000944  2140 0048                610              move.l  d0,tcbnext(a0)  ; New tail->next = head
+00000948  2948 0048                611              move.l  a0,tcbnext(a4)  ; Old tail->next = new tail
+0000094C  4E75                     612              rts
+0000094E                           613  
+0000094E                           614  ;------------------------------------------------------------------------------
+0000094E                           615  ; deq_ready_head: Removes the head node (rdytcb) from the circular ready list
+0000094E                           616  ;                 and advances rdytcb to the next ready task (or 0 if empty).
+0000094E                           617  ;------------------------------------------------------------------------------
+0000094E                           618  deq_ready_head:
+0000094E  2879 00000E2C            619              move.l  rdytcb,a4       ; A4 = current head
+00000954  B9FC 00000000            620              cmp.l   #0,a4
+0000095A  6700 0042                621              beq     deqr_done
+0000095E                           622  
+0000095E  2A6C 0048                623              move.l  tcbnext(a4),a5  ; A5 = second node in list
+00000962  BBCC                     624              cmp.l   a4,a5           ; Only one task in ready list?
+00000964  6600 0016                625              bne     deqr_multi
+00000968                           626  
+00000968                           627              ; Single element removed -> ready list is now empty
+00000968  23FC 00000000 00000E2C   628              move.l  #0,rdytcb
+00000972  297C 00000000 0048       629              move.l  #0,tcbnext(a4)
+0000097A  4E75                     630              rts
+0000097C                           631  
+0000097C                           632  deqr_multi:
+0000097C                           633              ; Find tail node pointing to A4 so we can relink it to A5
+0000097C  2C4D                     634              move.l  a5,a6
+0000097E                           635  deqr_find_tail:
+0000097E  B9EE 0048                636              cmp.l   tcbnext(a6),a4
+00000982  6700 0008                637              beq     deqr_relink
+00000986  2C6E 0048                638              move.l  tcbnext(a6),a6
+0000098A  60F2                     639              bra     deqr_find_tail
+0000098C                           640  
+0000098C                           641  deqr_relink:
+0000098C  2D4D 0048                642              move.l  a5,tcbnext(a6)  ; Tail now points to new head A5
+00000990  23CD 00000E2C            643              move.l  a5,rdytcb       ; Advance rdytcb to A5
+00000996  297C 00000000 0048       644              move.l  #0,tcbnext(a4)  ; Detach removed TCB
+0000099E                           645  deqr_done:
+0000099E  4E75                     646              rts
+000009A0                           647  
+000009A0                           648  ;------------------------------------------------------------------------------
+000009A0                           649  ; enq_wait: Appends TCB pointed to by A0 to the end of the linear wait list
+000009A0                           650  ;           (wttcb, null-terminated). Preserves A3, D1.
+000009A0                           651  ;------------------------------------------------------------------------------
+000009A0                           652  enq_wait:
+000009A0  217C 00000000 0048       653              move.l  #0,tcbnext(a0)  ; New tail always ends with 0
+000009A8  2879 00000E30            654              move.l  wttcb,a4
+000009AE  B9FC 00000000            655              cmp.l   #0,a4           ; Is wait list currently empty?
+000009B4  6600 000A                656              bne     enqw_find_tail
+000009B8  23C8 00000E30            657              move.l  a0,wttcb
+000009BE  4E75                     658              rts
+000009C0                           659  
+000009C0                           660  enqw_find_tail:
+000009C0  202C 0048                661              move.l  tcbnext(a4),d0
+000009C4  6700 0006                662              beq     enqw_attach
+000009C8  2840                     663              move.l  d0,a4
+000009CA  60F4                     664              bra     enqw_find_tail
+000009CC                           665  
+000009CC                           666  enqw_attach:
+000009CC  2948 0048                667              move.l  a0,tcbnext(a4)
+000009D0  4E75                     668              rts
+000009D2                           669  
+000009D2                           670  ;------------------------------------------------------------------------------
+000009D2                           671  ; clr_tcb_regs: Zeroes saved registers D0-D7 and A0-A6 in TCB pointed to by A0.
+000009D2                           672  ;------------------------------------------------------------------------------
+000009D2                           673  clr_tcb_regs:
+000009D2  217C 00000000 0000       674              move.l  #0,tcbd0(a0)
+000009DA  217C 00000000 0004       675              move.l  #0,tcbd1(a0)
+000009E2  217C 00000000 0008       676              move.l  #0,tcbd2(a0)
+000009EA  217C 00000000 000C       677              move.l  #0,tcbd3(a0)
+000009F2  217C 00000000 0010       678              move.l  #0,tcbd4(a0)
+000009FA  217C 00000000 0014       679              move.l  #0,tcbd5(a0)
+00000A02  217C 00000000 0018       680              move.l  #0,tcbd6(a0)
+00000A0A  217C 00000000 001C       681              move.l  #0,tcbd7(a0)
+00000A12  217C 00000000 0020       682              move.l  #0,tcba0(a0)
+00000A1A  217C 00000000 0024       683              move.l  #0,tcba1(a0)
+00000A22  217C 00000000 0028       684              move.l  #0,tcba2(a0)
+00000A2A  217C 00000000 002C       685              move.l  #0,tcba3(a0)
+00000A32  217C 00000000 0030       686              move.l  #0,tcba4(a0)
+00000A3A  217C 00000000 0034       687              move.l  #0,tcba5(a0)
+00000A42  217C 00000000 0038       688              move.l  #0,tcba6(a0)
+00000A4A  4E75                     689              rts
+00000A4C                           690  
+00000A4C                           691  ;==============================================================================
+00000A4C                           692  ; SCHEDULER (sched)
+00000A4C                           693  ; Selects the next task to run. If rdytcb is non-null, selects the head of
+00000A4C                           694  ; the ready queue; otherwise selects the internal Idle Task until a hardware
+00000A4C                           695  ; timer interrupt wakes a waiting user task.
+00000A4C                           696  ;==============================================================================
+00000A4C                           697  sched:
+00000A4C  2039 00000E2C            698              move.l  rdytcb,d0       ; Check if any user task is ready
+00000A52  6700 0010                699              beq     sched_idle      ; If rdytcb == 0, schedule Idle Task
+00000A56                           700  
+00000A56  23FC 00000000 00000E44   701              move.l  #0,is_idle      ; Running a user task
+00000A60  6000 0010                702              bra     disp
+00000A64                           703  
+00000A64                           704  sched_idle:
+00000A64  23FC 00000001 00000E44   705              move.l  #1,is_idle      ; Running the internal Idle Task
+00000A6E  6000 0002                706              bra     disp
+00000A72                           707  
+00000A72                           708  ;==============================================================================
+00000A72                           709  ; DISPATCHER (disp)
+00000A72                           710  ; Restores full CPU state (D0-D7, A0-A7, PC, SR) of the selected task and
+00000A72                           711  ; executes RTE to resume execution seamlessly.
+00000A72                           712  ;==============================================================================
+00000A72                           713  disp:
+00000A72  2039 00000E44            714              move.l  is_idle,d0
+00000A78  6700 000C                715              beq     disp_user
+00000A7C  207C 00000DC0            716              move.l  #idletcb,a0     ; A0 -> Idle Task TCB
+00000A82  6000 0008                717              bra     disp_restore
+00000A86                           718  
+00000A86                           719  disp_user:
+00000A86  2079 00000E2C            720              move.l  rdytcb,a0       ; A0 -> Selected Ready User TCB
+00000A8C                           721  
+00000A8C                           722  disp_restore:
+00000A8C                           723              ; Restore D1-D7 and A1-A6
+00000A8C  2228 0004                724              move.l  tcbd1(a0),d1
+00000A90  2428 0008                725              move.l  tcbd2(a0),d2
+00000A94  2628 000C                726              move.l  tcbd3(a0),d3
+00000A98  2828 0010                727              move.l  tcbd4(a0),d4
+00000A9C  2A28 0014                728              move.l  tcbd5(a0),d5
+00000AA0  2C28 0018                729              move.l  tcbd6(a0),d6
+00000AA4  2E28 001C                730              move.l  tcbd7(a0),d7
+00000AA8  2268 0024                731              move.l  tcba1(a0),a1
+00000AAC  2468 0028                732              move.l  tcba2(a0),a2
+00000AB0  2668 002C                733              move.l  tcba3(a0),a3
+00000AB4  2868 0030                734              move.l  tcba4(a0),a4
+00000AB8  2A68 0034                735              move.l  tcba5(a0),a5
+00000ABC  2C68 0038                736              move.l  tcba6(a0),a6
+00000AC0                           737  
+00000AC0                           738              ; Restore task's Stack Pointer (A7)
+00000AC0  2E68 003C                739              move.l  tcba7(a0),a7
+00000AC4                           740  
+00000AC4                           741              ; Reconstruct 68000 exception stack frame (PC then SR) for RTE
+00000AC4  598F                     742              sub.l   #4,sp           ; Push 32-bit Program Counter
+00000AC6  2028 0044                743              move.l  tcbpc(a0),d0
+00000ACA  2E80                     744              move.l  d0,(sp)
+00000ACC                           745  
+00000ACC  558F                     746              sub.l   #2,sp           ; Push 16-bit Status Register
+00000ACE  2028 0040                747              move.l  tcbsr(a0),d0
+00000AD2  3E80                     748              move.w  d0,(sp)
+00000AD4                           749  
+00000AD4                           750              ; Restore final working registers D0 and A0
+00000AD4  2028 0000                751              move.l  tcbd0(a0),d0
+00000AD8  2068 0020                752              move.l  tcba0(a0),a0
+00000ADC                           753  
+00000ADC  4E73                     754              rte                     ; Return from exception -> enters task!
+00000ADE                           755  
+00000ADE                           756  ;------------------------------------------------------------------------------
+00000ADE                           757  ; INTERNAL IDLE TASK (idle_task)
+00000ADE                           758  ; Runs only when all user tasks are blocked on timers or mutexes. Enables
+00000ADE                           759  ; interrupts (handled via SR=$2000) and loops until next timer interrupt.
+00000ADE                           760  ;------------------------------------------------------------------------------
+00000ADE                           761  idle_task:
+00000ADE  60FE                     762              bra     idle_task
+00000AE0                           763  
+00000AE0                           764  ;==============================================================================
+00000AE0                           765  ; RTOS KERNEL VARIABLES & STORAGE
+00000AE0                           766  ;==============================================================================
+00000AE0                           767              DS.W   0
+00000AE0                           768  tcblst      ds.b    tcblen*ntcblst  ; Pool of user Task Control Blocks
+00000DC0                           769  idletcb     ds.b    tcblen          ; Dedicated TCB for internal Idle Task
+00000E1C                           770  mtxlst      ds.b    mtxlen*nmutex   ; Array of system Mutex Control Blocks
+00000E2C                           771  rdytcb      ds.l    1               ; Pointer to head of circular Ready List
+00000E30                           772  wttcb       ds.l    1               ; Pointer to head of linear Wait List
+00000E34                           773  a0sav       ds.l    1               ; Temporary save slot for A0 during FLIH
+00000E38                           774  d0sav       ds.l    1               ; Temporary save slot for D0 during FLIH
+00000E3C                           775  id          ds.l    1               ; Active interrupt / system call ID
+00000E40                           776  time        ds.l    1               ; Monotonic system timer tick counter
+00000E44                           777  is_idle     ds.l    1               ; Flag: 1 if Idle Task is active, else 0
+00000E48                           778  
+00000E48                           779  ;==============================================================================
+00000E48                           780  ; USER APPLICATION TEST PROGRAMMES (prog1, prog2, prog3)
+00000E48                           781  ; Instructions: Uncomment ONLY ONE 'bra progX' line at 'usrcode' to select
+00000E48                           782  ;               which test programme executes after Reset.
+00000E48                           783  ;               Set Hardware Timer Interrupt 1 to 100ms in EASy68K.
+00000E48                           784  ;==============================================================================
+00001000                           785              org     usrcode
+00001000                           786  
+00001000                           787  start_usr:
+00001000                           788  ;            bra     prog1           ; Test 1: Stopwatch (Create Task & Wait Time)
+00001000  6000 0146                789             bra     prog2           ; Test 2: Radiation Monitor (Mutex Exclusion)
+00001004                           790  ;           bra     prog3           ; Test 3: Dynamic Task Creation & Deletion
+00001004                           791  
+00001004                           792  ;------------------------------------------------------------------------------
+00001004                           793  ; SHARED HELPER SUBROUTINE: disp_2hex
+00001004                           794  ; Displays the low byte of D0 as two hexadecimal digits on the rightmost two
+00001004                           795  ; 7-segment displays (sevseg6 = tens/high nibble, sevseg7 = units/low nibble),
+00001004                           796  ; with leading-zero blanking on sevseg6 when high nibble == 0.
+00001004                           797  ;------------------------------------------------------------------------------
+00001004                           798  disp_2hex:
+00001004  2F01                     799              move.l  d1,-(sp)        ; Preserve working registers
+00001006  2F02                     800              move.l  d2,-(sp)
+00001008  2F08                     801              move.l  a0,-(sp)
+0000100A                           802  
+0000100A  2200                     803              move.l  d0,d1           ; Copy byte value to D1
+0000100C  C2BC 0000000F            804              and.l   #$0000000F,d1   ; Isolate low nibble (units digit)
+00001012  207C 00001050            805              move.l  #kseg,a0
+00001018  D1C1                     806              add.l   d1,a0
+0000101A  13D0 00E0000E            807              move.b  (a0),sevseg7    ; Write units pattern to rightmost digit
+00001020                           808  
+00001020  2200                     809              move.l  d0,d1           ; Copy byte value to D1
+00001022  E889                     810              lsr.l   #4,d1           ; Shift high nibble into bits 3..0
+00001024  C2BC 0000000F            811              and.l   #$0000000F,d1
+0000102A  6700 0014                812              beq     d2h_blank       ; Blank leading zero if high nibble == 0
+0000102E                           813  
+0000102E  207C 00001050            814              move.l  #kseg,a0
+00001034  D1C1                     815              add.l   d1,a0
+00001036  13D0 00E0000C            816              move.b  (a0),sevseg6    ; Write tens pattern to second-from-right digit
+0000103C  6000 000A                817              bra     d2h_exit
+00001040                           818  
+00001040                           819  d2h_blank:
+00001040  13FC 0000 00E0000C       820              move.b  #$00,sevseg6    ; Blank unused leading digit ($00 = all off)
+00001048                           821  
+00001048                           822  d2h_exit:
+00001048  205F                     823              move.l  (sp)+,a0
+0000104A  241F                     824              move.l  (sp)+,d2
+0000104C  221F                     825              move.l  (sp)+,d1
+0000104E  4E75                     826              rts
+00001050                           827  
+00001050                           828  ; 7-Segment Display Lookup Table (0-F)
+00001050                           829  kseg:
+00001050= 3F                       830              dc.b    $3f             ; 0
+00001051= 06                       831              dc.b    $06             ; 1
+00001052= 5B                       832              dc.b    $5b             ; 2
+00001053= 4F                       833              dc.b    $4f             ; 3
+00001054= 66                       834              dc.b    $66             ; 4
+00001055= 6D                       835              dc.b    $6d             ; 5
+00001056= 7D                       836              dc.b    $7d             ; 6
+00001057= 07                       837              dc.b    $07             ; 7
+00001058= 7F                       838              dc.b    $7f             ; 8
+00001059= 67                       839              dc.b    $67             ; 9
+0000105A= 77                       840              dc.b    $77             ; A
+0000105B= 7C                       841              dc.b    $7c             ; b
+0000105C= 39                       842              dc.b    $39             ; C
+0000105D= 5E                       843              dc.b    $5e             ; d
+0000105E= 79                       844              dc.b    $79             ; E
+0000105F= 71                       845              dc.b    $71             ; F
+00001060                           846              DS.W   0
+00001060                           847  
+00001060                           848  ;******************************************************************************
+00001060                           849  ; TEST PROGRAMME 1 (prog1): STOPWATCH (Testing Create Task & Wait Time)
+00001060                           850  ; - Timer Interrupt 1 set to 100ms.
+00001060                           851  ; - Task 0 spawns Task 1, initialises stopwatch count = 0, and displays two
+00001060                           852  ;   digits on sevseg6/sevseg7 (with leading zero blanked).
+00001060                           853  ; - When p1_running == 1, T0 increments the count (wrapping 00..99 in BCD/hex
+00001060                           854  ;   or 0..59s; here 0..99 decimal seconds) and calls syswttm for 10 ticks (1s).
+00001060                           855  ; - Task 1 polls Pushbutton 0 (active-LOW) and toggles p1_running on each press.
+00001060                           856  ;******************************************************************************
+00001060                           857  prog1:
+00001060                           858              ; Clear all unused 7-segment displays (digits 0..5)
+00001060  13FC 0000 00E00000       859              move.b  #$00,sevseg0
+00001068  13FC 0000 00E00002       860              move.b  #$00,sevseg1
+00001070  13FC 0000 00E00004       861              move.b  #$00,sevseg2
+00001078  13FC 0000 00E00006       862              move.b  #$00,sevseg3
+00001080  13FC 0000 00E00008       863              move.b  #$00,sevseg4
+00001088  13FC 0000 00E0000A       864              move.b  #$00,sevseg5
+00001090                           865  
+00001090                           866              ; Initialise shared variables
+00001090  23FC 00000000 00001140   867              move.l  #0,p1_running   ; Stopwatch initially paused (0)
+0000109A  23FC 00000000 00001144   868              move.l  #0,p1_secs      ; Seconds counter = 0
+000010A4                           869  
+000010A4                           870              ; Spawn Task 1 (Button Monitor) with stack top at $7000
+000010A4  7001                     871              move.l  #syscr,d0
+000010A6  223C 00001110            872              move.l  #p1_t1,d1
+000010AC  243C 00007000            873              move.l  #$00007000,d2
+000010B2  4E40                     874              trap    #sys
+000010B4                           875  
+000010B4                           876  p1_t0_loop:
+000010B4                           877              ; Convert p1_secs (0..99) to packed BCD in D0 for clean decimal display
+000010B4  2039 00001144            878              move.l  p1_secs,d0
+000010BA  6100 0038                879              bsr     p1_bin_to_bcd
+000010BE  6100 FF44                880              bsr     disp_2hex       ; Display 2-digit seconds with blanking
+000010C2                           881  
+000010C2                           882              ; Check if stopwatch is currently running
+000010C2  2039 00001140            883              move.l  p1_running,d0
+000010C8  67EA                     884              beq     p1_t0_loop      ; If not running, do nothing & re-check
+000010CA                           885  
+000010CA                           886              ; Running: wait for 10 timer ticks (10 * 100ms = 1.0 second)
+000010CA  7006                     887              move.l  #syswttm,d0
+000010CC  720A                     888              move.l  #10,d1
+000010CE  4E40                     889              trap    #sys
+000010D0                           890  
+000010D0                           891              ; Re-verify running flag after wake-up and increment seconds (0..99)
+000010D0  2039 00001140            892              move.l  p1_running,d0
+000010D6  67DC                     893              beq     p1_t0_loop
+000010D8  2039 00001144            894              move.l  p1_secs,d0
+000010DE  5280                     895              add.l   #1,d0
+000010E0  B0BC 00000064            896              cmp.l   #100,d0
+000010E6  6600 0004                897              bne     p1_store_sec
+000010EA  7000                     898              move.l  #0,d0           ; Wrap from 99 back to 00
+000010EC                           899  p1_store_sec:
+000010EC  23C0 00001144            900              move.l  d0,p1_secs
+000010F2  60C0                     901              bra     p1_t0_loop
+000010F4                           902  
+000010F4                           903  ; Helper: Converts binary integer in D0 (0..99) into packed BCD in D0
+000010F4                           904  p1_bin_to_bcd:
+000010F4  7200                     905              move.l  #0,d1           ; D1 = tens counter
+000010F6                           906  p1_bcd_lp:
+000010F6  B0BC 0000000A            907              cmp.l   #10,d0
+000010FC  6B00 000C                908              bmi     p1_bcd_done
+00001100  0480 0000000A            909              sub.l   #10,d0
+00001106  5281                     910              add.l   #1,d1
+00001108  60EC                     911              bra     p1_bcd_lp
+0000110A                           912  p1_bcd_done:
+0000110A  E989                     913              lsl.l   #4,d1           ; Shift tens into upper nibble
+0000110C  8081                     914              or.l    d1,d0           ; Combine tens and units
+0000110E  4E75                     915              rts
+00001110                           916  
+00001110                           917  ; --- Task 1 (prog1): Pushbutton 0 Edge-Detected Toggle ---
+00001110                           918  p1_t1:
+00001110  1039 00E00014            919              move.b  sw,d0           ; Wait until Pushbutton 0 is pressed (bit 0 = 0)
+00001116  C0BC 00000001            920              and.l   #$01,d0
+0000111C  66F2                     921              bne     p1_t1
+0000111E                           922  
+0000111E                           923              ; Button pressed: toggle p1_running (0 <-> 1)
+0000111E  2039 00001140            924              move.l  p1_running,d0
+00001124  0A80 00000001            925              eor.l   #$01,d0
+0000112A  23C0 00001140            926              move.l  d0,p1_running
+00001130                           927  
+00001130                           928  p1_t1_rel:
+00001130  1039 00E00014            929              move.b  sw,d0           ; Wait until Pushbutton 0 is released (bit 0 = 1)
+00001136  C0BC 00000001            930              and.l   #$01,d0
+0000113C  67F2                     931              beq     p1_t1_rel
+0000113E  60D0                     932              bra     p1_t1
+00001140                           933  
+00001140                           934              DS.W   0
+00001140                           935  p1_running  ds.l    1               ; Shared run/pause state (0 = stop, 1 = run)
+00001144                           936  p1_secs     ds.l    1               ; Elapsed seconds (0..99)
+00001148                           937  
+00001148                           938  ;******************************************************************************
+00001148                           939  ; TEST PROGRAMME 2 (prog2): RADIATION MONITOR (Testing Mutex Synchronisation)
+00001148                           940  ; - Timer Interrupt 1 set to 100ms (100ms per detector sample slice).
+00001148                           941  ; - Mutex 0 protects shared running total 'p2_c'.
+00001148                           942  ; - Task 0 increments detector 'p2_a' and shared 'p2_c' (under Mutex 0).
+00001148                           943  ; - Task 1 increments detector 'p2_b' and shared 'p2_c' (under Mutex 0).
+00001148                           944  ; - If 'p2_c' exceeds critical threshold (p2_crit), RH LED (bit 0) lights.
+00001148                           945  ; - Task 2 waits 80 timer ticks (8.0 seconds), then displays average rate
+00001148                           946  ;   (p2_c / 8 = p2_c >> 3) in hex on the 7-segment display, and verifies
+00001148                           947  ;   mutex integrity: if (a + b - c) > 2, lights LH LED (bit 7) for error.
+00001148                           948  ;******************************************************************************
+00001148  =00001000                949  p2_crit     equ     $00001000       ; Critical radiation threshold
+00001148                           950  
+00001148                           951  prog2:
+00001148                           952              ; Blank 7-segment displays and clear LEDs at start
+00001148  13FC 0000 00E00000       953              move.b  #$00,sevseg0
+00001150  13FC 0000 00E00002       954              move.b  #$00,sevseg1
+00001158  13FC 0000 00E00004       955              move.b  #$00,sevseg2
+00001160  13FC 0000 00E00006       956              move.b  #$00,sevseg3
+00001168  13FC 0000 00E00008       957              move.b  #$00,sevseg4
+00001170  13FC 0000 00E0000A       958              move.b  #$00,sevseg5
+00001178  13FC 0000 00E0000C       959              move.b  #$00,sevseg6
+00001180  13FC 0000 00E0000E       960              move.b  #$00,sevseg7
+00001188  13FC 0000 00E00010       961              move.b  #$00,led
+00001190                           962  
+00001190                           963              ; Initialise counters
+00001190  23FC 00000000 000012FE   964              move.l  #0,p2_a
+0000119A  23FC 00000000 00001302   965              move.l  #0,p2_b
+000011A4  23FC 00000000 00001306   966              move.l  #0,p2_c
+000011AE                           967  
+000011AE                           968              ; Initialise Mutex 0 to 1 (available)
+000011AE  7005                     969              move.l  #sysinmx,d0
+000011B0  7200                     970              move.l  #0,d1           ; Mutex ID = 0
+000011B2  7401                     971              move.l  #1,d2           ; Initial value = 1
+000011B4  4E40                     972              trap    #sys
+000011B6                           973  
+000011B6                           974              ; Create Task 1 (Detector B sampler) with stack at $7000
+000011B6  7001                     975              move.l  #syscr,d0
+000011B8  223C 00001216            976              move.l  #p2_t1,d1
+000011BE  243C 00007000            977              move.l  #$00007000,d2
+000011C4  4E40                     978              trap    #sys
+000011C6                           979  
+000011C6                           980              ; Create Task 2 (8-second timer & verifier) with stack at $6000
+000011C6  7001                     981              move.l  #syscr,d0
+000011C8  223C 00001256            982              move.l  #p2_t2,d1
+000011CE  243C 00006000            983              move.l  #$00006000,d2
+000011D4  4E40                     984              trap    #sys
+000011D6                           985  
+000011D6                           986  ; --- Task 0 (prog2): Detector A Counter ---
+000011D6                           987  p2_t0_loop:
+000011D6                           988              ; Increment private counter p2_a
+000011D6  2039 000012FE            989              move.l  p2_a,d0
+000011DC  5280                     990              add.l   #1,d0
+000011DE  23C0 000012FE            991              move.l  d0,p2_a
+000011E4                           992  
+000011E4                           993              ; Acquire Mutex 0 before updating shared total p2_c
+000011E4  7003                     994              move.l  #syswtmx,d0
+000011E6  7200                     995              move.l  #0,d1           ; Mutex ID = 0
+000011E8  4E40                     996              trap    #sys
+000011EA                           997  
+000011EA                           998              ; Critical section: increment p2_c
+000011EA  2039 00001306            999              move.l  p2_c,d0
+000011F0  5280                    1000              add.l   #1,d0
+000011F2  23C0 00001306           1001              move.l  d0,p2_c
+000011F8                          1002  
+000011F8                          1003              ; Release Mutex 0
+000011F8  7004                    1004              move.l  #syssgmx,d0
+000011FA  7200                    1005              move.l  #0,d1           ; Mutex ID = 0
+000011FC  4E40                    1006              trap    #sys
+000011FE                          1007  
+000011FE                          1008              ; Check if p2_c exceeded critical threshold -> light RH LED (bit 0)
+000011FE  2039 00001306           1009              move.l  p2_c,d0
+00001204  B0BC 00001000           1010              cmp.l   #p2_crit,d0
+0000120A  63CA                    1011              bls     p2_t0_loop
+0000120C  0039 0001 00E00010      1012              or.b    #$01,led        ; Set RH LED without clearing LH error LED
+00001214  60C0                    1013              bra     p2_t0_loop
+00001216                          1014  
+00001216                          1015  ; --- Task 1 (prog2): Detector B Counter ---
+00001216                          1016  p2_t1:
+00001216                          1017              ; Increment private counter p2_b
+00001216  2039 00001302           1018              move.l  p2_b,d0
+0000121C  5280                    1019              add.l   #1,d0
+0000121E  23C0 00001302           1020              move.l  d0,p2_b
+00001224                          1021  
+00001224                          1022              ; Acquire Mutex 0 before updating shared total p2_c
+00001224  7003                    1023              move.l  #syswtmx,d0
+00001226  7200                    1024              move.l  #0,d1           ; Mutex ID = 0
+00001228  4E40                    1025              trap    #sys
+0000122A                          1026  
+0000122A                          1027              ; Critical section: increment p2_c
+0000122A  2039 00001306           1028              move.l  p2_c,d0
+00001230  5280                    1029              add.l   #1,d0
+00001232  23C0 00001306           1030              move.l  d0,p2_c
+00001238                          1031  
+00001238                          1032              ; Release Mutex 0
+00001238  7004                    1033              move.l  #syssgmx,d0
+0000123A  7200                    1034              move.l  #0,d1           ; Mutex ID = 0
+0000123C  4E40                    1035              trap    #sys
+0000123E                          1036  
+0000123E                          1037              ; Check if p2_c exceeded critical threshold -> light RH LED (bit 0)
+0000123E  2039 00001306           1038              move.l  p2_c,d0
+00001244  B0BC 00001000           1039              cmp.l   #p2_crit,d0
+0000124A  63CA                    1040              bls     p2_t1
+0000124C  0039 0001 00E00010      1041              or.b    #$01,led        ; Set RH LED
+00001254  60C0                    1042              bra     p2_t1
+00001256                          1043  
+00001256                          1044  ; --- Task 2 (prog2): 8-Second Measurement Reporter & Integrity Checker ---
+00001256                          1045  p2_t2:
+00001256                          1046              ; Wait 80 timer ticks (80 * 100ms = 8.0 seconds)
+00001256  7006                    1047              move.l  #syswttm,d0
+00001258  7250                    1048              move.l  #80,d1
+0000125A  4E40                    1049              trap    #sys
+0000125C                          1050  
+0000125C                          1051              ; Lock Mutex 0 to read a consistent snapshot of counters
+0000125C  7003                    1052              move.l  #syswtmx,d0
+0000125E  7200                    1053              move.l  #0,d1
+00001260  4E40                    1054              trap    #sys
+00001262                          1055  
+00001262                          1056              ; Compute average count per second = c / 8 (logical right shift by 3)
+00001262  2039 00001306           1057              move.l  p2_c,d0
+00001268  E688                    1058              lsr.l   #3,d0
+0000126A  6100 0030               1059              bsr     p2_disp_hex4    ; Display 16-bit hex result on right 4 digits
+0000126E                          1060  
+0000126E                          1061              ; Verify exclusion integrity: check if (a + b - c) > 2
+0000126E  2239 000012FE           1062              move.l  p2_a,d1
+00001274  D2B9 00001302           1063              add.l   p2_b,d1
+0000127A  92B9 00001306           1064              sub.l   p2_c,d1         ; D1 = (a + b) - c
+00001280  B2BC 00000002           1065              cmp.l   #2,d1
+00001286  6F00 000A               1066              ble     p2_t2_ok        ; If <= 2, mutex prevented race conditions!
+0000128A                          1067  
+0000128A                          1068              ; Error detected: light LH LED (bit 7 = $80)
+0000128A  0039 0080 00E00010      1069              or.b    #$80,led
+00001292                          1070  
+00001292                          1071  p2_t2_ok:
+00001292                          1072              ; Release Mutex 0 and terminate Task 2 cleanly
+00001292  7004                    1073              move.l  #syssgmx,d0
+00001294  7200                    1074              move.l  #0,d1
+00001296  4E40                    1075              trap    #sys
+00001298                          1076  
+00001298  7002                    1077              move.l  #sysdel,d0
+0000129A  4E40                    1078              trap    #sys
+0000129C                          1079  
+0000129C                          1080  ; Helper: Displays lower 16 bits of D0 in hex across sevseg4..sevseg7
+0000129C                          1081  p2_disp_hex4:
+0000129C  2200                    1082              move.l  d0,d1
+0000129E  C2BC 0000000F           1083              and.l   #$0F,d1
+000012A4  207C 00001050           1084              move.l  #kseg,a0
+000012AA  D1C1                    1085              add.l   d1,a0
+000012AC  13D0 00E0000E           1086              move.b  (a0),sevseg7
+000012B2                          1087  
+000012B2  2200                    1088              move.l  d0,d1
+000012B4  E889                    1089              lsr.l   #4,d1
+000012B6  C2BC 0000000F           1090              and.l   #$0F,d1
+000012BC  207C 00001050           1091              move.l  #kseg,a0
+000012C2  D1C1                    1092              add.l   d1,a0
+000012C4  13D0 00E0000C           1093              move.b  (a0),sevseg6
+000012CA                          1094  
+000012CA  2200                    1095              move.l  d0,d1
+000012CC  E089                    1096              lsr.l   #8,d1
+000012CE  C2BC 0000000F           1097              and.l   #$0F,d1
+000012D4  207C 00001050           1098              move.l  #kseg,a0
+000012DA  D1C1                    1099              add.l   d1,a0
+000012DC  13D0 00E0000A           1100              move.b  (a0),sevseg5
+000012E2                          1101  
+000012E2  2200                    1102              move.l  d0,d1
+000012E4  E089                    1103              lsr.l   #8,d1
+000012E6  E889                    1104              lsr.l   #4,d1
+000012E8  C2BC 0000000F           1105              and.l   #$0F,d1
+000012EE  207C 00001050           1106              move.l  #kseg,a0
+000012F4  D1C1                    1107              add.l   d1,a0
+000012F6  13D0 00E00008           1108              move.b  (a0),sevseg4
+000012FC  4E75                    1109              rts
+000012FE                          1110  
+000012FE                          1111              DS.W   0
+000012FE                          1112  p2_a        ds.l    1               ; Detector A pulse count
+00001302                          1113  p2_b        ds.l    1               ; Detector B pulse count
+00001306                          1114  p2_c        ds.l    1               ; Shared combined pulse count (a + b)
+0000130A                          1115  
+0000130A                          1116  ;******************************************************************************
+0000130A                          1117  ; TEST PROGRAMME 3 (prog3): TASK DELETION & TCB REUSE DEMONSTRATION
+0000130A                          1118  ; Demonstrates both self-deletion (sysdel) and dynamic TCB slot recycling:
+0000130A                          1119  ; - Task 0 spawns a temporary worker task (p3_worker) and a persistent LED
+0000130A                          1120  ;   heartbeat task (p3_heartbeat, flashes LED 7 every 5 ticks).
+0000130A                          1121  ; - p3_worker counts from 1 to 5 on sevseg7 (1 count per 5 ticks = 0.5s), then
+0000130A                          1122  ;   calls 'sysdel' to terminate itself and free its TCB slot.
+0000130A                          1123  ; - Meanwhile, Task 0 waits until p3_worker finishes (p3_done == 1), then
+0000130A                          1124  ;   proves the TCB slot and stack were cleanly returned to the system by
+0000130A                          1125  ;   spawning 7 additional concurrent tasks (filling all 8 TCB slots!) and
+0000130A                          1126  ;   verifying that an 8th creation attempt gracefully returns err_fail (-1),
+0000130A                          1127  ;   lighting LED 0 to confirm robust error handling.
+0000130A                          1128  ;******************************************************************************
+0000130A                          1129  prog3:
+0000130A  13FC 0000 00E00000      1130              move.b  #$00,sevseg0
+00001312  13FC 0000 00E00002      1131              move.b  #$00,sevseg1
+0000131A  13FC 0000 00E00004      1132              move.b  #$00,sevseg2
+00001322  13FC 0000 00E00006      1133              move.b  #$00,sevseg3
+0000132A  13FC 0000 00E00008      1134              move.b  #$00,sevseg4
+00001332  13FC 0000 00E0000A      1135              move.b  #$00,sevseg5
+0000133A  13FC 0000 00E0000C      1136              move.b  #$00,sevseg6
+00001342  13FC 0000 00E0000E      1137              move.b  #$00,sevseg7
+0000134A  13FC 0000 00E00010      1138              move.b  #$00,led
+00001352                          1139  
+00001352  23FC 00000000 00001442  1140              move.l  #0,p3_done
+0000135C                          1141  
+0000135C                          1142              ; 1. Spawn persistent Heartbeat Task (flashes LED 7)
+0000135C  7001                    1143              move.l  #syscr,d0
+0000135E  223C 0000142A           1144              move.l  #p3_heartbeat,d1
+00001364  243C 00007000           1145              move.l  #$00007000,d2
+0000136A  4E40                    1146              trap    #sys
+0000136C                          1147  
+0000136C                          1148              ; 2. Spawn finite Worker Task (counts 1..5 then calls sysdel)
+0000136C  7001                    1149              move.l  #syscr,d0
+0000136E  223C 000013FC           1150              move.l  #p3_worker,d1
+00001374  243C 00006800           1151              move.l  #$00006800,d2
+0000137A  4E40                    1152              trap    #sys
+0000137C                          1153  
+0000137C                          1154              ; 3. Task 0 waits until Worker Task sets p3_done = 1 and deletes itself
+0000137C                          1155  p3_wait_wrk:
+0000137C  7006                    1156              move.l  #syswttm,d0
+0000137E  7202                    1157              move.l  #2,d1
+00001380  4E40                    1158              trap    #sys
+00001382  2039 00001442           1159              move.l  p3_done,d0
+00001388  67F2                    1160              beq     p3_wait_wrk
+0000138A                          1161  
+0000138A                          1162              ; Give 2 extra ticks to ensure p3_worker has executed sysdel
+0000138A  7006                    1163              move.l  #syswttm,d0
+0000138C  7202                    1164              move.l  #2,d1
+0000138E  4E40                    1165              trap    #sys
+00001390                          1166  
+00001390                          1167              ; 4. Verify TCB slot was freed: spawn 6 dummy tasks (T0 + HB + 6 = 8 TCBs)
+00001390  7806                    1168              move.l  #6,d4           ; Counter = 6 new tasks
+00001392  2A3C 00006000           1169              move.l  #$00006000,d5   ; Initial stack address for dummy tasks
+00001398                          1170  p3_fill_lp:
+00001398  7001                    1171              move.l  #syscr,d0
+0000139A  223C 0000143A           1172              move.l  #p3_dummy,d1
+000013A0  2405                    1173              move.l  d5,d2
+000013A2  4E40                    1174              trap    #sys
+000013A4  B0BC 00000000           1175              cmp.l   #err_ok,d0      ; Confirm TCB allocation succeeded
+000013AA  6600 0046               1176              bne     p3_err_ind
+000013AE  0485 00000200           1177              sub.l   #$00000200,d5   ; Next dummy stack 512 bytes lower
+000013B4  5384                    1178              sub.l   #1,d4
+000013B6  66E0                    1179              bne     p3_fill_lp
+000013B8                          1180  
+000013B8                          1181              ; 5. Attempt to create a 9th task when all 8 TCBs are full -> must fail!
+000013B8  7001                    1182              move.l  #syscr,d0
+000013BA  223C 0000143A           1183              move.l  #p3_dummy,d1
+000013C0  243C 00005000           1184              move.l  #$00005000,d2
+000013C6  4E40                    1185              trap    #sys
+000013C8  B0BC FFFFFFFF           1186              cmp.l   #err_fail,d0    ; Expected error code -1
+000013CE  6600 0022               1187              bne     p3_err_ind
+000013D2                          1188  
+000013D2                          1189              ; Success! Light LED 0 ($01) to indicate full TCB reuse & overflow check passed
+000013D2  0039 0001 00E00010      1190              or.b    #$01,led
+000013DA  13FC 0079 00E0000C      1191              move.b  #$79,sevseg6    ; Display 'E' (End/Pass)
+000013E2  13FC 003F 00E0000E      1192              move.b  #$3f,sevseg7    ; Display '0' (0 errors)
+000013EA                          1193  
+000013EA                          1194  p3_t0_idle:
+000013EA  7006                    1195              move.l  #syswttm,d0
+000013EC  720A                    1196              move.l  #10,d1
+000013EE  4E40                    1197              trap    #sys
+000013F0  60F8                    1198              bra     p3_t0_idle
+000013F2                          1199  
+000013F2                          1200  p3_err_ind:
+000013F2  0039 0040 00E00010      1201              or.b    #$40,led        ; Light LED 6 on unexpected error
+000013FA  60EE                    1202              bra     p3_t0_idle
+000013FC                          1203  
+000013FC                          1204  ; --- Finite Worker Task: Counts 1..5 on sevseg7, then deletes itself ---
+000013FC                          1205  p3_worker:
+000013FC  7601                    1206              move.l  #1,d3           ; Start count at 1
+000013FE                          1207  p3_wrk_lp:
+000013FE  207C 00001050           1208              move.l  #kseg,a0
+00001404  D1C3                    1209              add.l   d3,a0
+00001406  13D0 00E0000E           1210              move.b  (a0),sevseg7    ; Display current count (1..5)
+0000140C                          1211  
+0000140C  7006                    1212              move.l  #syswttm,d0     ; Wait 5 ticks (0.5s)
+0000140E  7205                    1213              move.l  #5,d1
+00001410  4E40                    1214              trap    #sys
+00001412                          1215  
+00001412  5283                    1216              add.l   #1,d3
+00001414  B6BC 00000006           1217              cmp.l   #6,d3
+0000141A  66E2                    1218              bne     p3_wrk_lp
+0000141C                          1219  
+0000141C                          1220              ; Signal completion and invoke sysdel to terminate self
+0000141C  23FC 00000001 00001442  1221              move.l  #1,p3_done
+00001426  7002                    1222              move.l  #sysdel,d0
+00001428  4E40                    1223              trap    #sys
+0000142A                          1224  
+0000142A                          1225  ; --- Persistent Heartbeat Task: Toggles LED 7 continuously ---
+0000142A                          1226  p3_heartbeat:
+0000142A  0A39 0080 00E00010      1227              eor.b   #$80,led        ; Toggle LED 7
+00001432  7006                    1228              move.l  #syswttm,d0
+00001434  7205                    1229              move.l  #5,d1
+00001436  4E40                    1230              trap    #sys
+00001438  60F0                    1231              bra     p3_heartbeat
+0000143A                          1232  
+0000143A                          1233  ; --- Dummy Task: Holds a TCB slot cleanly while sleeping ---
+0000143A                          1234  p3_dummy:
+0000143A  7006                    1235              move.l  #syswttm,d0
+0000143C  7232                    1236              move.l  #50,d1
+0000143E  4E40                    1237              trap    #sys
+00001440  60F8                    1238              bra     p3_dummy
+00001442                          1239  
+00001442                          1240              DS.W   0
+00001442                          1241  p3_done     ds.l    1               ; Flag set by p3_worker prior to calling sysdel
+00001446                          1242  
+00001446                          1243              END     res             ; End of file; entry point = Reset Vector
+
+No errors detected
+No warnings generated
+
+
+SYMBOL TABLE INFORMATION
+Symbol-name         Value
+-------------------------
+A0SAV               E34
+CLR_TCB_REGS        9D2
+CR_FIND_LP          6AA
+CR_FOUND            6C8
+D0SAV               E38
+D2H_BLANK           1040
+D2H_EXIT            1048
+DEQR_DONE           99E
+DEQR_FIND_TAIL      97E
+DEQR_MULTI          97C
+DEQR_RELINK         98C
+DEQ_READY_HEAD      94E
+DISP                A72
+DISP_2HEX           1004
+DISP_RESTORE        A8C
+DISP_USER           A86
+ENQR_FIND_TAIL      936
+ENQR_INSERT         944
+ENQR_NONEMPTY       930
+ENQW_ATTACH         9CC
+ENQW_FIND_TAIL      9C0
+ENQ_READY           91A
+ENQ_WAIT            9A0
+ERR_FAIL            FFFFFFFF
+ERR_OK              0
+FL1                 51C
+FLSINT              50E
+FLTINT              4F2
+FL_SAVE_CTX         53C
+FL_USER_TCB         536
+ID                  E3C
+IDLESTK             A00
+IDLETCB             DC0
+IDLE_TASK           ADE
+INMX_FAIL           8C2
+INMX_VALID          8A6
+IS_IDLE             E44
+KSEG                1050
+LED                 E00010
+MTX                 0
+MTXLEN              4
+MTXLST              E1C
+MTXVAL              0
+NMUTEX              4
+NTCBLST             8
+P1_BCD_DONE         110A
+P1_BCD_LP           10F6
+P1_BIN_TO_BCD       10F4
+P1_RUNNING          1140
+P1_SECS             1144
+P1_STORE_SEC        10EC
+P1_T0_LOOP          10B4
+P1_T1               1110
+P1_T1_REL           1130
+P2_A                12FE
+P2_B                1302
+P2_C                1306
+P2_CRIT             1000
+P2_DISP_HEX4        129C
+P2_T0_LOOP          11D6
+P2_T1               1216
+P2_T2               1256
+P2_T2_OK            1292
+P3_DONE             1442
+P3_DUMMY            143A
+P3_ERR_IND          13F2
+P3_FILL_LP          1398
+P3_HEARTBEAT        142A
+P3_T0_IDLE          13EA
+P3_WAIT_WRK         137C
+P3_WORKER           13FC
+P3_WRK_LP           13FE
+PROG1               1060
+PROG2               1148
+PROG3               130A
+RDYTCB              E2C
+RES                 400
+RES_MTX_LP          47E
+RES_TCB_LP          444
+SCHED               A4C
+SCHED_IDLE          A64
+SERV                59A
+SEVSEG0             E00000
+SEVSEG1             E00002
+SEVSEG2             E00004
+SEVSEG3             E00006
+SEVSEG4             E00008
+SEVSEG5             E0000A
+SEVSEG6             E0000C
+SEVSEG7             E0000E
+SGMX_BAD_ID         86A
+SGMX_NEXT           812
+SGMX_NONE_WT        856
+SGMX_SCAN_LP        7F0
+SGMX_TO_READY       836
+SGMX_UNLINK_MID     832
+SGMX_WAKE_TASK      81A
+SRV_CREATE          69C
+SRV_DELETE          710
+SRV_IN_MTX          876
+SRV_SG_MTX          7C0
+SRV_TIMER           5FC
+SRV_WT_MTX          750
+SRV_WT_TIM          8CE
+START_USR           1000
+SW                  E00014
+SW_PERM             E00012
+SYS                 0
+SYSCR               1
+SYSDEL              2
+SYSINMX             5
+SYSSGMX             4
+SYSSTK              800
+SYSTIM              0
+SYSWTMX             3
+SYSWTTM             6
+TCB                 0
+TCBA0               20
+TCBA1               24
+TCBA2               28
+TCBA3               2C
+TCBA4               30
+TCBA5               34
+TCBA6               38
+TCBA7               3C
+TCBD0               0
+TCBD1               4
+TCBD2               8
+TCBD3               C
+TCBD4               10
+TCBD5               14
+TCBD6               18
+TCBD7               1C
+TCBLEN              5C
+TCBLST              AE0
+TCBMID              58
+TCBNEXT             48
+TCBPC               44
+TCBSR               40
+TCBUSED             4C
+TCBWTIM             50
+TCBWTYPE            54
+TIME                E40
+TM_NEXT_NODE        670
+TM_REQUEUE          658
+TM_SCAN_DONE        676
+TM_SCAN_LP          616
+TM_UNLINK_MID       654
+USRCODE             1000
+USRSTK              8000
+WTMX_BAD_ID         7B4
+WTMX_BLOCK          790
+WTTCB               E30
+WTTM_YIELD          90E
+WT_MUTEX            2
+WT_NONE             0
+WT_TIMER            1
